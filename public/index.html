@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content="Event and lifestyle photography — real moments, shared." />
+    <title>Tyler Photos</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,400;0,600;1,400&family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;1,9..40,400&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#app">Skip to content</a>
+    <header class="site-header">
+      <a class="logo" href="/" data-link>Tyler Photos</a>
+      <div class="site-header-end">
+        <nav class="site-nav" aria-label="Primary">
+          <a href="/" data-link>Home</a>
+          <a href="/albums" data-link>Albums</a>
+          <a href="/contact" data-link>Contact</a>
+        </nav>
+        <div id="header-auth" class="header-auth" aria-live="polite"></div>
+      </div>
+    </header>
+
+    <main id="app" class="main-shell" tabindex="-1"></main>
+
+    <div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true" aria-label="Photo viewer">
+      <button type="button" class="lightbox-close" aria-label="Close">&times;</button>
+      <button type="button" class="lightbox-prev" aria-label="Previous photo">‹</button>
+      <button type="button" class="lightbox-next" aria-label="Next photo">›</button>
+      <div class="lightbox-stage">
+        <img class="lightbox-image" alt="" />
+        <p class="lightbox-counter" aria-live="polite"></p>
+      </div>
+    </div>
+
+    <footer class="site-footer">
+      <p class="footer-copy">&copy; <span id="footer-year"></span> Tyler Photos</p>
+      <a class="footer-owner" href="/login" data-link>Owner</a>
+    </footer>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

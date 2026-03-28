@@ -1,0 +1,12 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Public read so album links work without sign-in.
+    // Writes: only the photographer account (same email as OWNER_EMAIL on the server).
+    match /albums/{albumId}/{fileName} {
+      allow read: if true;
+      allow write: if request.auth != null
+        && request.auth.token.email == "tylerism@gmail.com";
+    }
+  }
+}

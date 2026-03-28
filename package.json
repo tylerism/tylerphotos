@@ -1,0 +1,19 @@
+{
+  "name": "tylerphotos",
+  "version": "1.0.0",
+  "description": "Photography portfolio with Firebase (albums, Storage, owner-only admin)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "deploy": "firebase deploy"
+  },
+  "keywords": ["photography", "firebase", "express"],
+  "license": "MIT",
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "firebase-admin": "^12.7.0"
+  }
+}
