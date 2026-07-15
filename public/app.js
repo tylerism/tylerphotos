@@ -7,10 +7,19 @@ import {
   onAuthStateChanged
 } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js";
 import {
+  getDatabase,
+  ref as dbRef,
+  get,
+  update,
+  remove,
+  set
+} from "https://www.gstatic.com/firebasejs/11.0.2/firebase-database.js";
+import {
   getStorage,
   ref,
   uploadBytes,
-  getDownloadURL
+  getDownloadURL,
+  deleteObject
 } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-storage.js";
 
 const firebaseConfig = {
@@ -23,7 +32,7 @@ const firebaseConfig = {
   appId: "1:159874138076:web:0371df0d01c4e5e75f1919"
 };
 
-const CONTACT_EMAIL = "you@example.com";
+const CONTACT_EMAIL = "tylerism@gmail.com";
 
 /** Required to submit “Create account” (not your login password). */
 const ACCOUNT_CREATION_CODE = "OMGLOVE!";
@@ -31,6 +40,7 @@ const ACCOUNT_CREATION_CODE = "OMGLOVE!";
 const state = {
   firebaseApp: null,
   auth: null,
+  db: null,
   storage: null,
   user: null,
   idToken: null,
@@ -73,6 +83,11 @@ const footerYear = document.querySelector("#footer-year");
 
 let lightboxPhotos = [];
 let lightboxIndex = 0;
+/** Album page: () => server photoTotal (updates as more pages load). */
+let lightboxGetPhotoTotal = null;
+/** Album page: async () => number of photos appended (0 if none). */
+let lightboxLoadMore = null;
+let lightboxLoadingMore = false;
 
 function escapeHtml(value = "") {
   return String(value)
@@ -152,33 +167,8 @@ function initFirebase() {
   if (state.firebaseApp) return;
   state.firebaseApp = initializeApp(firebaseConfig);
   state.auth = getAuth(state.firebaseApp);
+  state.db = getDatabase(state.firebaseApp);
   state.storage = getStorage(state.firebaseApp);
-}
-
-async function fetchWithTimeout(url, init = {}, timeoutMs = 25000) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  try {
-    return await fetch(url, { ...init, signal: ctrl.signal });
-  } catch (err) {
-    if (err.name === "AbortError") {
-      throw new Error(
-        "Request timed out. The server or Firebase may be unreachable—check that the app is running and Realtime Database credentials are set (see .env.example)."
-      );
-    }
-    const msg = String(err.message || "");
-    if (
-      err.name === "TypeError" ||
-      /failed to fetch|load failed|networkerror|connection refused|ecconnrefused/i.test(msg)
-    ) {
-      throw new Error(
-        "Cannot reach the API server (connection refused). Start the app from the tylerphotos folder with: npm run dev — then open http://localhost:3000 (not a file:// page). On Firebase Hosting, deploy the api function and hosting rewrites together."
-      );
-    }
-    throw err;
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
 async function refreshSession() {
@@ -188,59 +178,330 @@ async function refreshSession() {
     return;
   }
   state.idToken = await state.user.getIdToken();
-  try {
-    const res = await fetchWithTimeout(
-      "/api/me",
-      { headers: { Authorization: `Bearer ${state.idToken}` } },
-      12000
-    );
-    const text = await res.text();
-    const ct = (res.headers.get("content-type") || "").toLowerCase();
-    if (!ct.includes("application/json")) {
-      state.isOwner = false;
-      return;
-    }
-    const data = JSON.parse(text);
-    state.isOwner = Boolean(data.isOwner);
-  } catch {
-    state.isOwner = false;
+  const email = (state.user.email || "").toLowerCase();
+  state.isOwner = email === CONTACT_EMAIL.toLowerCase();
+}
+
+function requireOwnerAction() {
+  if (!state.isOwner) {
+    throw new Error("You are not allowed to manage albums.");
   }
 }
 
-async function apiJson(path, options = {}) {
-  const headers = { Accept: "application/json", ...(options.headers || {}) };
-  if (options.body && !headers["Content-Type"]) {
-    headers["Content-Type"] = "application/json";
+function photosObjectToArray(photosVal) {
+  if (!photosVal || typeof photosVal !== "object") return [];
+  return Object.entries(photosVal)
+    .map(([id, item]) => ({ id, ...item }))
+    .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+}
+
+function stripPhotosForList(raw) {
+  if (!raw) return null;
+  const { photos, ...meta } = raw;
+  const list = photosObjectToArray(photos);
+  return {
+    ...meta,
+    photoCount: list.length,
+    coverUrl: list[0]?.thumbUrl || list[0]?.url || null
+  };
+}
+
+function albumWithPhotoPage(raw, offset, limit) {
+  const all = photosObjectToArray(raw.photos);
+  const total = all.length;
+  const slice = all.slice(offset, offset + limit);
+  return {
+    id: raw.id,
+    type: raw.type,
+    title: raw.title,
+    description: raw.description,
+    createdAt: raw.createdAt,
+    updatedAt: raw.updatedAt,
+    photos: slice,
+    photoTotal: total,
+    photoOffset: offset,
+    photoLimit: limit
+  };
+}
+
+function photoStoragePaths(photo) {
+  const paths = [photo?.path];
+  if (photo?.displayPath) paths.push(photo.displayPath);
+  if (photo?.thumbPath) paths.push(photo.thumbPath);
+  return paths.filter(Boolean);
+}
+
+async function deleteStoragePaths(paths) {
+  const unique = [...new Set(paths.filter(Boolean))];
+  await Promise.all(
+    unique.map((storagePath) =>
+      deleteObject(ref(state.storage, storagePath)).catch(() => {})
+    )
+  );
+}
+
+async function getAlbumRaw(albumId) {
+  const snap = await get(dbRef(state.db, `albums/${albumId}`));
+  if (!snap.exists()) return null;
+  return { id: albumId, ...snap.val() };
+}
+
+async function fetchAlbumsList() {
+  const snap = await get(dbRef(state.db, "albums"));
+  if (!snap.exists()) return [];
+  const value = snap.val();
+  return Object.entries(value)
+    .map(([id, item]) => stripPhotosForList({ id, ...item }))
+    .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+}
+
+async function fetchAlbumPage(albumId, offset = 0, limit = 20) {
+  const album = await getAlbumRaw(albumId);
+  if (!album) throw new Error("Album not found.");
+  const pageLimit = Math.min(100, Math.max(1, limit));
+  const pageOffset = Math.max(0, offset);
+  return albumWithPhotoPage(album, pageOffset, pageLimit);
+}
+
+async function createAlbum(title, description) {
+  requireOwnerAction();
+  const id = crypto.randomUUID();
+  const timestamp = new Date().toISOString();
+  const album = {
+    type: "album",
+    title,
+    description,
+    createdAt: timestamp,
+    updatedAt: timestamp
+  };
+  await set(dbRef(state.db, `albums/${id}`), album);
+  return { id, ...album, photos: [] };
+}
+
+async function updateAlbum(albumId, { title, description }) {
+  requireOwnerAction();
+  const album = await getAlbumRaw(albumId);
+  if (!album) throw new Error("Album not found.");
+  const payload = {};
+  if (title !== undefined) {
+    const nextTitle = String(title || "").trim();
+    if (!nextTitle) throw new Error("Title cannot be empty.");
+    payload.title = nextTitle;
   }
-  if (state.idToken) {
-    headers.Authorization = `Bearer ${state.idToken}`;
+  if (description !== undefined) {
+    payload.description = String(description || "").trim();
   }
-  const res = await fetchWithTimeout(path, { ...options, headers });
-  const text = await res.text();
-  const ct = (res.headers.get("content-type") || "").toLowerCase();
-  if (!ct.includes("application/json")) {
-    const hint =
-      text.trimStart().startsWith("<!") || text.trimStart().startsWith("<html")
-        ? "Got HTML instead of JSON—/api may not be routed to your server (e.g. deploy the api function) or you opened a static file."
-        : "Server did not return JSON.";
-    throw new Error(hint);
+  if (!Object.keys(payload).length) {
+    throw new Error("Provide title and/or description to update.");
   }
-  let data = null;
-  try {
-    data = text ? JSON.parse(text) : null;
-  } catch {
-    throw new Error("Server returned invalid JSON.");
+  await update(dbRef(state.db, `albums/${albumId}`), {
+    ...payload,
+    updatedAt: new Date().toISOString()
+  });
+  return fetchAlbumPage(albumId, 0, 20);
+}
+
+async function registerAlbumPhotos(albumId, photos) {
+  requireOwnerAction();
+  const album = await getAlbumRaw(albumId);
+  if (!album) throw new Error("Album not found.");
+  if (!Array.isArray(photos) || photos.length === 0) {
+    throw new Error("Provide a non-empty photos array.");
   }
-  if (!res.ok) {
-    const msg = data?.error || res.statusText || "Request failed";
-    throw new Error(msg);
+
+  const existingPhotos = photosObjectToArray(album.photos);
+  const takenKeys = new Set(
+    existingPhotos.map((p) => photoNameKey(p.fileName)).filter(Boolean)
+  );
+
+  for (const item of photos) {
+    const fileName = String(item.fileName || "").trim();
+    if (!fileName) {
+      throw new Error(
+        "Each photo must include fileName (the original filename) so duplicates can be prevented."
+      );
+    }
+    const key = photoNameKey(fileName);
+    if (!key) throw new Error("Invalid fileName.");
+    if (takenKeys.has(key)) {
+      throw new Error(
+        `A photo named "${fileName}" already exists in this album (file names are unique per album, case-insensitive).`
+      );
+    }
+    takenKeys.add(key);
   }
-  return data;
+
+  const updates = {};
+  const now = new Date().toISOString();
+  for (const item of photos) {
+    const id = String(item.id || "").trim();
+    const url = String(item.url || "").trim();
+    const path = String(item.path || "").trim();
+    const fileName = String(item.fileName || "").trim();
+    if (!id || !url || !path) {
+      throw new Error("Each photo needs id, url, and path (storage object path).");
+    }
+    const row = {
+      url,
+      path,
+      fileName,
+      createdAt: item.createdAt || now
+    };
+    const originalUrl = String(item.originalUrl || "").trim();
+    const displayPath = String(item.displayPath || "").trim();
+    const thumbUrl = String(item.thumbUrl || "").trim();
+    const thumbPath = String(item.thumbPath || "").trim();
+    if (originalUrl) row.originalUrl = originalUrl;
+    if (displayPath) row.displayPath = displayPath;
+    if (thumbUrl) row.thumbUrl = thumbUrl;
+    if (thumbPath) row.thumbPath = thumbPath;
+    updates[`albums/${albumId}/photos/${id}`] = row;
+  }
+  updates[`albums/${albumId}/updatedAt`] = now;
+  await update(dbRef(state.db), updates);
+}
+
+async function deleteAlbumPhoto(albumId, photoId) {
+  requireOwnerAction();
+  const album = await getAlbumRaw(albumId);
+  if (!album) throw new Error("Album not found.");
+  const target = photosObjectToArray(album.photos).find((p) => p.id === photoId);
+  if (!target) throw new Error("Photo not found.");
+  await deleteStoragePaths(photoStoragePaths(target));
+  await remove(dbRef(state.db, `albums/${albumId}/photos/${photoId}`));
+  await set(dbRef(state.db, `albums/${albumId}/updatedAt`), new Date().toISOString());
+}
+
+async function batchDeleteAlbumPhotos(albumId, ids) {
+  requireOwnerAction();
+  const uniqueIds = [...new Set((ids || []).map((x) => String(x).trim()).filter(Boolean))];
+  if (!uniqueIds.length) throw new Error("Provide a non-empty ids array.");
+  const album = await getAlbumRaw(albumId);
+  if (!album) throw new Error("Album not found.");
+  const photos = photosObjectToArray(album.photos);
+  const idSet = new Set(uniqueIds);
+  const targets = photos.filter((p) => idSet.has(p.id));
+  if (targets.length !== uniqueIds.length) {
+    throw new Error("One or more photo ids are not in this album.");
+  }
+  await deleteStoragePaths(targets.flatMap(photoStoragePaths));
+  const updates = {};
+  for (const id of uniqueIds) {
+    updates[`albums/${albumId}/photos/${id}`] = null;
+  }
+  updates[`albums/${albumId}/updatedAt`] = new Date().toISOString();
+  await update(dbRef(state.db), updates);
+}
+
+async function deleteAlbum(albumId) {
+  requireOwnerAction();
+  const album = await getAlbumRaw(albumId);
+  if (!album) throw new Error("Album not found.");
+  const photos = photosObjectToArray(album.photos);
+  await deleteStoragePaths(photos.flatMap(photoStoragePaths));
+  await remove(dbRef(state.db, `albums/${albumId}`));
 }
 
 function fileExtension(filename = "") {
   const m = /\.[a-z0-9]+$/i.exec(filename);
   return m ? m[0].toLowerCase() : ".jpg";
+}
+
+/** Grid: `thumbUrl` (legacy) or `url` (web JPEG). Lightbox: `url`. Full download: `originalUrl` or `url`. */
+function photoFullDownloadUrl(photo) {
+  const u = photo?.originalUrl || photo?.url;
+  return String(u || "").trim();
+}
+
+/**
+ * Site-facing JPEG: resize + quality steps until ≤ cap (Firebase-friendly: small downloads, one derivative).
+ * @see https://firebase.google.com/docs/storage - client compress before upload reduces cost/latency.
+ */
+const WEB_JPEG_MAX_BYTES = 1024 * 1024;
+const WEB_MAX_LONG_EDGE_START = 2400;
+const WEB_MIN_LONG_EDGE = 720;
+const WEB_FLOOR_LONG_EDGE = 480;
+/** Stepped qualities (canvas JPEG); lower steps help hit the byte cap on noisy images. */
+const WEB_JPEG_QUALITY_STEPS = [0.82, 0.74, 0.66, 0.58, 0.5, 0.42, 0.34, 0.28];
+
+/**
+ * Single web-optimized JPEG blob (target ≤ WEB_JPEG_MAX_BYTES). Decode once.
+ */
+async function buildWebOptimizedJpegBlob(file) {
+  if (!file?.type?.startsWith("image/") || file.type === "image/svg+xml") return null;
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    await new Promise((resolve, reject) => {
+      img.onload = resolve;
+      img.onerror = reject;
+      img.src = objectUrl;
+    });
+    const w = img.naturalWidth;
+    const h = img.naturalHeight;
+    if (!w || !h) return null;
+
+    function canvasForMaxSide(maxSide) {
+      let tw = w;
+      let th = h;
+      const longest = Math.max(w, h);
+      if (longest > maxSide) {
+        if (w >= h) {
+          tw = maxSide;
+          th = Math.round((h / w) * maxSide);
+        } else {
+          th = maxSide;
+          tw = Math.round((w / h) * maxSide);
+        }
+      }
+      const canvas = document.createElement("canvas");
+      canvas.width = tw;
+      canvas.height = th;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return null;
+      ctx.drawImage(img, 0, 0, tw, th);
+      return canvas;
+    }
+
+    async function canvasToJpeg(canvas, quality) {
+      return new Promise((resolve, reject) => {
+        canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("toBlob failed"))), "image/jpeg", quality);
+      });
+    }
+
+    let maxSide = Math.min(WEB_MAX_LONG_EDGE_START, Math.max(w, h));
+    while (maxSide >= WEB_MIN_LONG_EDGE) {
+      const canvas = canvasForMaxSide(maxSide);
+      if (!canvas) return null;
+      for (const q of WEB_JPEG_QUALITY_STEPS) {
+        const blob = await canvasToJpeg(canvas, q);
+        if (blob.size <= WEB_JPEG_MAX_BYTES) return blob;
+      }
+      if (Math.max(w, h) <= maxSide) break;
+      maxSide = Math.round(maxSide * 0.82);
+    }
+
+    let side = Math.min(WEB_MIN_LONG_EDGE, Math.max(w, h));
+    while (side >= WEB_FLOOR_LONG_EDGE) {
+      const canvas = canvasForMaxSide(side);
+      if (!canvas) return null;
+      for (const q of WEB_JPEG_QUALITY_STEPS) {
+        const blob = await canvasToJpeg(canvas, q);
+        if (blob.size <= WEB_JPEG_MAX_BYTES) return blob;
+      }
+      if (Math.max(w, h) <= side) break;
+      side = Math.round(side * 0.85);
+    }
+
+    const canvas = canvasForMaxSide(WEB_FLOOR_LONG_EDGE);
+    if (!canvas) return null;
+    const lastQ = WEB_JPEG_QUALITY_STEPS[WEB_JPEG_QUALITY_STEPS.length - 1];
+    return canvasToJpeg(canvas, lastQ);
+  } catch {
+    return null;
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
 }
 
 /** Match server: basename, trim, lowercase — one file name per album. */
@@ -275,18 +536,41 @@ async function uploadPhotoFile(albumId, file) {
   await uploadBytes(storageRef, file, {
     contentType: file.type || "image/jpeg"
   });
-  const url = await getDownloadURL(storageRef);
+  const originalUrl = await getDownloadURL(storageRef);
+
+  const webBlob = await buildWebOptimizedJpegBlob(file);
+  if (!webBlob) {
+    return {
+      id: photoId,
+      url: originalUrl,
+      path: storagePath,
+      fileName: file.name || "image.jpg"
+    };
+  }
+
+  const webPath = `albums/${albumId}/${photoId}_web.jpg`;
+  const webRef = ref(state.storage, webPath);
+  await uploadBytes(webRef, webBlob, { contentType: "image/jpeg" });
+  const webUrl = await getDownloadURL(webRef);
+
   return {
     id: photoId,
-    url,
     path: storagePath,
-    fileName: file.name || "image.jpg"
+    fileName: file.name || "image.jpg",
+    url: webUrl,
+    originalUrl,
+    displayPath: webPath,
+    webBytes: webBlob.size
   };
 }
 
-function openLightbox(photos, index) {
+function openLightbox(photos, index, options = {}) {
   lightboxPhotos = photos;
   lightboxIndex = Math.max(0, Math.min(index, photos.length - 1));
+  lightboxGetPhotoTotal =
+    typeof options.getPhotoTotal === "function" ? options.getPhotoTotal : null;
+  lightboxLoadMore = typeof options.loadMore === "function" ? options.loadMore : null;
+  lightboxLoadingMore = false;
   lightboxEl.classList.remove("hidden");
   document.body.style.overflow = "hidden";
   updateLightboxView();
@@ -297,26 +581,107 @@ function closeLightbox() {
   lightboxEl.classList.add("hidden");
   document.body.style.overflow = "";
   lightboxPhotos = [];
+  lightboxGetPhotoTotal = null;
+  lightboxLoadMore = null;
+  lightboxLoadingMore = false;
+}
+
+function lightboxDisplayTotal() {
+  const fromServer = lightboxGetPhotoTotal ? lightboxGetPhotoTotal() : null;
+  if (fromServer == null || !Number.isFinite(fromServer)) return lightboxPhotos.length;
+  return Math.max(fromServer, lightboxPhotos.length, lightboxIndex + 1);
 }
 
 function updateLightboxView() {
   const photo = lightboxPhotos[lightboxIndex];
   if (!photo) return;
+  const totalLabel = lightboxDisplayTotal();
   lightboxImage.src = photo.url;
-  lightboxImage.alt = `Photo ${lightboxIndex + 1} of ${lightboxPhotos.length}`;
-  lightboxCounter.textContent = `${lightboxIndex + 1} / ${lightboxPhotos.length}`;
+  lightboxImage.alt = `Photo ${lightboxIndex + 1} of ${totalLabel}`;
+  const loadingPart = lightboxLoadingMore ? " …" : "";
+  lightboxCounter.textContent = `${lightboxIndex + 1} / ${totalLabel}${loadingPart}`;
+  const dl = lightboxEl.querySelector(".lightbox-download");
+  if (dl) {
+    const full = photoFullDownloadUrl(photo);
+    const name = photo.fileName || "photo.jpg";
+    dl.dataset.downloadUrl = full;
+    dl.dataset.downloadName = name;
+    const hasFull = Boolean(photo.originalUrl);
+    dl.hidden = !full;
+    dl.title = hasFull ? `Download original: ${name}` : `Download: ${name}`;
+  }
 }
 
-function stepLightbox(delta) {
+async function stepLightbox(delta) {
   if (!lightboxPhotos.length) return;
-  lightboxIndex = (lightboxIndex + delta + lightboxPhotos.length) % lightboxPhotos.length;
-  updateLightboxView();
+  const displayTotal = lightboxDisplayTotal();
+
+  if (delta === 1) {
+    if (lightboxIndex < lightboxPhotos.length - 1) {
+      lightboxIndex += 1;
+      updateLightboxView();
+      return;
+    }
+    if (lightboxPhotos.length < displayTotal && lightboxLoadMore && !lightboxLoadingMore) {
+      lightboxLoadingMore = true;
+      updateLightboxView();
+      try {
+        const added = await lightboxLoadMore();
+        lightboxLoadingMore = false;
+        if (added > 0 && lightboxIndex + 1 < lightboxPhotos.length) {
+          lightboxIndex += 1;
+          updateLightboxView();
+          return;
+        }
+        updateLightboxView();
+        return;
+      } catch {
+        lightboxLoadingMore = false;
+        updateLightboxView();
+        return;
+      }
+    }
+    lightboxIndex = 0;
+    updateLightboxView();
+    return;
+  }
+
+  if (delta === -1) {
+    if (lightboxIndex > 0) {
+      lightboxIndex -= 1;
+      updateLightboxView();
+      return;
+    }
+    lightboxIndex = lightboxPhotos.length - 1;
+    updateLightboxView();
+  }
 }
 
 function bindLightboxUi() {
   lightboxEl.querySelector(".lightbox-close").addEventListener("click", closeLightbox);
-  lightboxEl.querySelector(".lightbox-prev").addEventListener("click", () => stepLightbox(-1));
-  lightboxEl.querySelector(".lightbox-next").addEventListener("click", () => stepLightbox(1));
+  lightboxEl.querySelector(".lightbox-prev").addEventListener("click", () => {
+    void stepLightbox(-1);
+  });
+  lightboxEl.querySelector(".lightbox-next").addEventListener("click", () => {
+    void stepLightbox(1);
+  });
+
+  lightboxEl.querySelector(".lightbox-download")?.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const btn = e.currentTarget;
+    const href = btn.dataset.downloadUrl;
+    const filename = btn.dataset.downloadName || "photo.jpg";
+    if (!href) return;
+    const a = document.createElement("a");
+    a.href = href;
+    a.download = filename;
+    a.target = "_blank";
+    a.rel = "noopener";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  });
 
   lightboxEl.addEventListener("click", (e) => {
     if (e.target === lightboxEl) closeLightbox();
@@ -325,15 +690,80 @@ function bindLightboxUi() {
   window.addEventListener("keydown", (e) => {
     if (lightboxEl.classList.contains("hidden")) return;
     if (e.key === "Escape") closeLightbox();
-    if (e.key === "ArrowLeft") stepLightbox(-1);
-    if (e.key === "ArrowRight") stepLightbox(1);
+    if (e.key === "ArrowLeft") void stepLightbox(-1);
+    if (e.key === "ArrowRight") void stepLightbox(1);
+  });
+}
+
+const HOME_RECENT_ALBUM_COUNT = 6;
+
+function buildAlbumGridCardsHtml(list) {
+  return list
+    .map((a) => {
+      const cover = a.coverUrl
+        ? `<img src="${escapeHtml(a.coverUrl)}" alt="" loading="lazy" decoding="async" />`
+        : `<div style="height:100%;display:flex;align-items:center;justify-content:center;color:var(--text-muted);font-size:0.85rem;">No photos yet</div>`;
+      const count = typeof a.photoCount === "number" ? a.photoCount : 0;
+      const del =
+        state.isOwner && state.authReady
+          ? `<button type="button" class="album-card-delete" data-album-delete="${escapeHtml(a.id)}" aria-label="Delete album">&times;</button>`
+          : "";
+      return `
+      <div class="album-card-wrap">
+        ${del}
+        <a class="album-card" href="/albums/${escapeHtml(a.id)}" data-link>
+          <div class="album-card-image">${cover}</div>
+          <div class="album-card-body">
+            <h2 class="album-card-title">${escapeHtml(a.title || "Untitled")}</h2>
+            <p class="album-card-meta">${count} photo${count === 1 ? "" : "s"}</p>
+          </div>
+        </a>
+      </div>`;
+    })
+    .join("");
+}
+
+function bindAlbumCardDeleteButtons() {
+  appEl.querySelectorAll("[data-album-delete]").forEach((btn) => {
+    btn.addEventListener("click", async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const id = btn.getAttribute("data-album-delete");
+      if (!id || !window.confirm("Delete this album and all of its photos permanently?")) return;
+      try {
+        await refreshSession();
+        await deleteAlbum(id);
+        render();
+      } catch (err) {
+        alert(err.message);
+      }
+    });
   });
 }
 
 async function renderHome() {
+  let recentSection = "";
+  try {
+    const data = await fetchAlbumsList();
+    if (!Array.isArray(data)) {
+      throw new Error("Albums data returned an unexpected shape.");
+    }
+    const recent = data.slice(0, HOME_RECENT_ALBUM_COUNT);
+    if (recent.length > 0) {
+      recentSection = `
+    <section class="home-recent" aria-labelledby="home-recent-heading">
+      <h2 id="home-recent-heading" class="home-recent-title">Recent albums</h2>
+      <p class="home-recent-lead">Newest collections first.</p>
+      <div class="album-grid">${buildAlbumGridCardsHtml(recent)}</div>
+      <p class="home-recent-more"><a class="home-recent-link" href="/albums" data-link>View all albums</a></p>
+    </section>`;
+    }
+  } catch (e) {
+    recentSection = `<p class="page-sub home-recent-error" style="color:#e8a598">${escapeHtml(e.message)}</p>`;
+  }
+
   appEl.innerHTML = `
     <section class="hero">
-      <p class="hero-eyebrow">Photography</p>
       <h1 class="hero-title">Life, unposed — moments you will want to relive.</h1>
       <p class="hero-lead">
         I am a photographer focused on real life and real events: the laughter between poses,
@@ -342,6 +772,7 @@ async function renderHome() {
       </p>
       <a class="hero-cta" href="/albums" data-link>Browse albums</a>
     </section>
+    ${recentSection}
     <div class="home-columns">
       <div class="home-block">
         <h2>Events &amp; gatherings</h2>
@@ -359,15 +790,17 @@ async function renderHome() {
       </div>
     </div>
   `;
+
+  bindAlbumCardDeleteButtons();
 }
 
 async function renderAlbums() {
   appEl.innerHTML = `<p class="page-sub">Loading albums…</p>`;
   let list = [];
   try {
-    const data = await apiJson("/api/albums");
+    const data = await fetchAlbumsList();
     if (!Array.isArray(data)) {
-      throw new Error("Albums API returned an unexpected shape. Check server logs.");
+      throw new Error("Albums data returned an unexpected shape.");
     }
     list = data;
   } catch (e) {
@@ -382,7 +815,7 @@ async function renderAlbums() {
   const notOwnerBanner =
     state.authReady && state.user && !state.isOwner
       ? `<div class="owner-banner owner-banner--warn" role="status">
-          <p>You’re signed in, but this account isn’t set as the photographer on the server yet, so creating albums and uploads stay disabled.</p>
+          <p>You’re signed in, but only the photographer account (${escapeHtml(CONTACT_EMAIL)}) can create albums and upload photos.</p>
         </div>`
       : "";
 
@@ -410,29 +843,7 @@ async function renderAlbums() {
   `
       : "";
 
-  const cards = list
-    .map((a) => {
-      const cover = a.coverUrl
-        ? `<img src="${escapeHtml(a.coverUrl)}" alt="" loading="lazy" />`
-        : `<div style="height:100%;display:flex;align-items:center;justify-content:center;color:var(--text-muted);font-size:0.85rem;">No photos yet</div>`;
-      const count = typeof a.photoCount === "number" ? a.photoCount : 0;
-      const del =
-        state.isOwner && state.authReady
-          ? `<button type="button" class="album-card-delete" data-album-delete="${escapeHtml(a.id)}" aria-label="Delete album">&times;</button>`
-          : "";
-      return `
-      <div class="album-card-wrap">
-        ${del}
-        <a class="album-card" href="/albums/${escapeHtml(a.id)}" data-link>
-          <div class="album-card-image">${cover}</div>
-          <div class="album-card-body">
-            <h2 class="album-card-title">${escapeHtml(a.title || "Untitled")}</h2>
-            <p class="album-card-meta">${count} photo${count === 1 ? "" : "s"}</p>
-          </div>
-        </a>
-      </div>`;
-    })
-    .join("");
+  const cards = buildAlbumGridCardsHtml(list);
 
   const emptyAlbumsHtml = (() => {
     if (list.length > 0) return "";
@@ -469,10 +880,7 @@ async function renderAlbums() {
       const description = String(fd.get("description") || "").trim();
       try {
         await refreshSession();
-        await apiJson("/api/albums", {
-          method: "POST",
-          body: JSON.stringify({ title, description })
-        });
+        await createAlbum(title, description);
         form.reset();
         status.textContent = "Album created.";
         render();
@@ -482,21 +890,7 @@ async function renderAlbums() {
     });
   }
 
-  appEl.querySelectorAll("[data-album-delete]").forEach((btn) => {
-    btn.addEventListener("click", async (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      const id = btn.getAttribute("data-album-delete");
-      if (!id || !window.confirm("Delete this album and all of its photos permanently?")) return;
-      try {
-        await refreshSession();
-        await apiJson(`/api/albums/${encodeURIComponent(id)}`, { method: "DELETE" });
-        render();
-      } catch (err) {
-        alert(err.message);
-      }
-    });
-  });
+  bindAlbumCardDeleteButtons();
 }
 
 async function renderAlbum(albumId) {
@@ -514,15 +908,14 @@ async function renderAlbum(albumId) {
   let observer = null;
   let debounceTimer = null;
 
-  async function fetchAlbumPage(offset) {
-    const q = `?offset=${offset}&limit=${PAGE}`;
-    return apiJson(`/api/albums/${encodeURIComponent(albumId)}${q}`);
+  async function fetchAlbumPageLocal(offset) {
+    return fetchAlbumPage(albumId, offset, PAGE);
   }
 
   appEl.innerHTML = `<p class="page-sub">Loading album…</p>`;
   let albumMeta;
   try {
-    albumMeta = await fetchAlbumPage(0);
+    albumMeta = await fetchAlbumPageLocal(0);
   } catch (e) {
     appEl.innerHTML = `
       <div class="back-row"><a class="back-link" href="/albums" data-link>← Albums</a></div>
@@ -547,7 +940,7 @@ async function renderAlbum(albumId) {
       <div class="photo-tile-wrap" data-photo-id="${escapeHtml(p.id)}">
         ${ownerChk}
         <button type="button" class="photo-tile" data-index="${index}" aria-label="Open photo ${index + 1}">
-          <img src="${escapeHtml(p.url)}" alt="" loading="lazy" />
+          <img src="${escapeHtml(p.thumbUrl || p.url)}" alt="" loading="lazy" decoding="async" />
         </button>
         ${del}
       </div>`;
@@ -556,17 +949,6 @@ async function renderAlbum(albumId) {
   const countLine = `${photoTotal} photo${photoTotal === 1 ? "" : "s"}${
     loadedPhotos.length < photoTotal ? ` · showing ${loadedPhotos.length}` : ""
   }`;
-
-  const albumGuestHint =
-    state.authReady && (!state.user || !state.isOwner)
-      ? `<div class="owner-banner owner-banner--guest owner-banner--compact" role="note">
-          <p>${
-            !state.user
-              ? `<a href="/login" data-link>Sign in</a> as the owner to upload photos to this album.`
-              : `Only the photographer account can upload. This sign-in isn’t marked as owner on the server yet.`
-          }</p>
-        </div>`
-      : "";
 
   const ownerBar =
     state.isOwner && state.authReady
@@ -610,7 +992,7 @@ async function renderAlbum(albumId) {
       ? `
     <section class="owner-panel" aria-label="Upload to this album">
       <h2>Add photos to this album</h2>
-      <p class="owner-panel-lead">Pick files or drop images below. Each <strong>file name</strong> must be unique in this album (case-insensitive); duplicates in your selection or already in the album are skipped. Large batches upload in parallel.</p>
+      <p class="owner-panel-lead">Each image is <strong>two uploads</strong>: your <strong>original</strong> file (for “download full size”) and one <strong>web JPEG</strong> (long edge up to ~${WEB_MAX_LONG_EDGE_START}px, tuned to about <strong>≤1&nbsp;MB</strong> when the browser can compress it—grid and lightbox both use that copy so pages stay fast on Firebase Storage bandwidth). Formats the browser can’t re-encode (or non-images) stay original-only. The <strong>status line</strong> lists average web file size. File names must be unique in this album. Large batches upload in parallel.</p>
       <div class="upload-dropzone" id="album-upload-dropzone" tabindex="-1">
         <input type="file" id="album-upload-input" accept="image/*" multiple />
         <button type="button" class="btn" id="album-upload-btn" style="margin-top:0.75rem">Upload selected</button>
@@ -641,7 +1023,6 @@ async function renderAlbum(albumId) {
         ? `<p class="page-sub">${escapeHtml(albumMeta.description)}</p><p class="page-sub album-count-line">${escapeHtml(countLine)}</p>`
         : `<p class="page-sub album-count-line">${escapeHtml(countLine)}</p>`
     }
-    ${albumGuestHint}
     ${ownerEditDetails}
     ${ownerBar}
     ${ownerUpload}
@@ -677,9 +1058,7 @@ async function renderAlbum(albumId) {
       (async () => {
         try {
           await refreshSession();
-          await apiJson(`/api/albums/${encodeURIComponent(albumId)}/photos/${encodeURIComponent(id)}`, {
-            method: "DELETE"
-          });
+          await deleteAlbumPhoto(albumId, id);
           render();
         } catch (err) {
           alert(err.message);
@@ -691,20 +1070,32 @@ async function renderAlbum(albumId) {
     const btn = e.target.closest(".photo-tile");
     if (!btn || !document.getElementById("album-photo-grid")?.contains(btn)) return;
     const i = Number(btn.dataset.index);
-    if (Number.isFinite(i)) openLightbox(loadedPhotos, i);
+    if (Number.isFinite(i)) {
+      openLightbox(loadedPhotos, i, {
+        getPhotoTotal: () => photoTotal,
+        loadMore: () => loadMorePhotos({ bypassCooldown: true })
+      });
+    }
   }
 
   appEl.addEventListener("change", onPhotoSelectChange);
   appEl.addEventListener("click", onAlbumGridClick);
 
-  async function loadMorePhotos() {
+  /**
+   * @param {{ bypassCooldown?: boolean }} [options]
+   * @returns {Promise<number>} Number of new photos appended.
+   */
+  async function loadMorePhotos(options = {}) {
+    const bypassCooldown = options.bypassCooldown === true;
     const statusEl = document.getElementById("album-load-status");
-    if (Date.now() < nextLoadAllowedAt || loadingMore || loadedPhotos.length >= photoTotal) return;
+    if (!bypassCooldown && Date.now() < nextLoadAllowedAt) return 0;
+    if (loadingMore || loadedPhotos.length >= photoTotal) return 0;
+    const before = loadedPhotos.length;
     loadingMore = true;
     if (statusEl) statusEl.textContent = "Loading more photos…";
     try {
       await refreshSession();
-      const next = await fetchAlbumPage(loadedPhotos.length);
+      const next = await fetchAlbumPageLocal(loadedPhotos.length);
       const batch = next.photos || [];
       photoTotal = Number(next.photoTotal) || photoTotal;
       const startIdx = loadedPhotos.length;
@@ -725,8 +1116,10 @@ async function renderAlbum(albumId) {
         observer.disconnect();
         observer = null;
       }
+      return loadedPhotos.length - before;
     } catch (err) {
       if (statusEl) statusEl.textContent = err.message || "Could not load more.";
+      return 0;
     } finally {
       loadingMore = false;
       nextLoadAllowedAt = Date.now() + 500;
@@ -781,10 +1174,7 @@ async function renderAlbum(albumId) {
     if (!window.confirm(`Permanently delete ${ids.length} selected photo(s)?`)) return;
     try {
       await refreshSession();
-      await apiJson(`/api/albums/${encodeURIComponent(albumId)}/photos/batch-delete`, {
-        method: "POST",
-        body: JSON.stringify({ ids })
-      });
+      await batchDeleteAlbumPhotos(albumId, ids);
       selectedIds.clear();
       render();
     } catch (err) {
@@ -796,7 +1186,7 @@ async function renderAlbum(albumId) {
     if (!window.confirm("Delete this entire album and all photos permanently?")) return;
     try {
       await refreshSession();
-      await apiJson(`/api/albums/${encodeURIComponent(albumId)}`, { method: "DELETE" });
+      await deleteAlbum(albumId);
       navigate("/albums");
     } catch (err) {
       alert(err.message);
@@ -817,10 +1207,7 @@ async function renderAlbum(albumId) {
     if (statusEl) statusEl.textContent = "";
     try {
       await refreshSession();
-      await apiJson(`/api/albums/${encodeURIComponent(albumId)}`, {
-        method: "PATCH",
-        body: JSON.stringify({ title, description })
-      });
+      await updateAlbum(albumId, { title, description });
       render();
     } catch (err) {
       if (statusEl) statusEl.textContent = err.message;
@@ -919,12 +1306,19 @@ async function renderAlbum(albumId) {
           updateBar();
           return row;
         });
-        await apiJson(`/api/albums/${encodeURIComponent(albumId)}/photos`, {
-          method: "POST",
-          body: JSON.stringify({ photos: results })
-        });
+        await registerAlbumPhotos(albumId, results);
         const skipNote = skipped.length ? `Skipped ${skipped.length} duplicate name(s). ` : "";
-        statusEl.textContent = `${skipNote}Uploaded ${toUpload.length} photo${toUpload.length === 1 ? "" : "s"}.`;
+        const withWeb = results.filter((r) => r.displayPath).length;
+        const originalsOnly = results.length - withWeb;
+        const webSizes = results.map((r) => r.webBytes).filter((n) => Number.isFinite(n) && n > 0);
+        const avgWeb =
+          webSizes.length > 0 ? Math.round(webSizes.reduce((a, b) => a + b, 0) / webSizes.length) : 0;
+        const avgWebLabel = avgWeb > 0 ? ` Average web JPEG size: ~${(avgWeb / 1024).toFixed(0)} KB.` : "";
+        const previewNote =
+          withWeb === results.length
+            ? ` Every photo has original + web JPEG (target ≤1 MB).${avgWebLabel}`
+            : ` ${withWeb} photo${withWeb === 1 ? "" : "s"} got a web JPEG; ${originalsOnly} kept original only (could not build a web copy in-browser).${avgWebLabel}`;
+        statusEl.textContent = `${skipNote}Uploaded ${toUpload.length} photo${toUpload.length === 1 ? "" : "s"}.${previewNote}`;
         uploadInput.value = "";
         render();
       } catch (err) {
@@ -940,17 +1334,33 @@ async function renderAlbum(albumId) {
 
 function renderContact() {
   appEl.innerHTML = `
-    <h1 class="page-title">Contact</h1>
-    <p class="page-sub">Planning something you want remembered honestly? Reach out.</p>
-    <div class="contact-card">
-      <p>
-        Email is the best way to reach me for bookings, timeline questions, or sharing a link to
-        your event details.
+    <article class="contact-layout">
+      <h1 class="page-title">Contact</h1>
+      <p class="contact-byline"><strong>Tyler Pugh</strong></p>
+      <p class="page-sub contact-page-lead">
+        Planning something loud, soft, weird, or wonderfully ordinary? I’m on the board for it.
+        I’m still new enough that my calendar flexes and my rates stay competitive — same energy,
+        smaller sticker shock — so if you need someone to catch the toast, the dance-floor chaos,
+        and the one cousin doing something unexplainable, I’m your human.
       </p>
-      <p>
-        <a href="mailto:${escapeHtml(CONTACT_EMAIL)}">${escapeHtml(CONTACT_EMAIL)}</a>
+      <p class="contact-hire-blurb">
+        Available for hire for events: weddings, parties, gatherings, anything where people actually
+        show up. You get enthusiasm, honest photos, and pricing that reflects “I’m building the book,
+        not resting on laurels I don’t have yet.”
       </p>
-    </div>
+      <p class="contact-hire-blurb">
+        Spotted yourself or someone you love in an album here? The galleries are optimized for the web;
+        if you want the <strong>RAW</strong> or other full camera files for an image you see—so you can edit, print,
+        or archive however you like—just email and say which album and photo (or send a screenshot).
+        I’m happy to get you the real deal.
+      </p>
+      <div class="contact-card">
+        <p class="contact-email-line">
+          Best for bookings, timelines, “can I get the RAW for this shot?”, and “can you shoot this?” questions:
+          <a href="mailto:${escapeHtml(CONTACT_EMAIL)}">${escapeHtml(CONTACT_EMAIL)}</a>
+        </p>
+      </div>
+    </article>
   `;
 }
 
@@ -1023,7 +1433,7 @@ function renderLogin() {
       } else {
         gate.className = "login-status login-status--pending";
         gate.textContent =
-          "You can browse everything, but uploading and new albums stay off until the site host adds your email as the photographer account. If that’s you, set your owner email in the server environment to match this sign-in address, restart the host, and refresh this page.";
+          "You can browse everything, but uploading and new albums are limited to the photographer account. Sign in with the same email used for this site’s admin access.";
       }
     }
     document.querySelector("#logout-btn")?.addEventListener("click", async () => {

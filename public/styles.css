@@ -229,6 +229,45 @@ body {
   background: rgba(201, 169, 98, 0.28);
 }
 
+.home-recent {
+  max-width: 1100px;
+  margin: 0 auto 4rem;
+}
+
+.home-recent-title {
+  margin: 0 0 0.35rem;
+  font-family: var(--font-display);
+  font-size: clamp(1.75rem, 3.5vw, 2.25rem);
+  font-weight: 600;
+  text-align: center;
+  color: var(--text);
+}
+
+.home-recent-lead {
+  margin: 0 0 1.75rem;
+  text-align: center;
+  font-size: 0.95rem;
+  color: var(--text-muted);
+}
+
+.home-recent-more {
+  margin: 1.75rem 0 0;
+  text-align: center;
+}
+
+.home-recent-link {
+  color: var(--accent);
+  font-weight: 600;
+  font-size: 0.85rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  text-decoration: none;
+}
+
+.home-recent-link:hover {
+  text-decoration: underline;
+}
+
 .home-columns {
   display: grid;
   gap: 2rem;
@@ -394,6 +433,10 @@ body {
     grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
     gap: 0.65rem;
   }
+}
+
+.photo-tile-wrap {
+  position: relative;
 }
 
 .photo-tile {
@@ -633,10 +676,6 @@ textarea {
   transition: opacity 0.15s ease;
 }
 
-.photo-tile-wrap {
-  position: relative;
-}
-
 .photo-tile-wrap:hover .photo-delete {
   opacity: 1;
 }
@@ -710,18 +749,53 @@ textarea {
 }
 
 /* Contact */
+.contact-layout {
+  max-width: 38rem;
+  margin: 0;
+  text-align: left;
+}
+
+.contact-byline {
+  margin: 0 0 0.35rem;
+  font-size: 1.1rem;
+  color: var(--text);
+  letter-spacing: 0.02em;
+}
+
+.contact-page-lead {
+  margin-bottom: 1.25rem;
+  text-align: left;
+  max-width: none;
+}
+
+.contact-hire-blurb {
+  margin: 0 0 1.75rem;
+  color: var(--text-muted);
+  line-height: 1.65;
+  max-width: none;
+}
+
 .contact-card {
-  max-width: 520px;
-  margin: 0 auto;
+  max-width: none;
+  margin: 0;
   padding: 2rem;
   border-radius: var(--radius);
   border: 1px solid var(--border);
   background: var(--bg-elevated);
+  text-align: left;
 }
 
 .contact-card p {
   margin: 0 0 1rem;
   color: var(--text-muted);
+}
+
+.contact-card p:last-child {
+  margin-bottom: 0;
+}
+
+.contact-email-line {
+  margin: 0;
 }
 
 .contact-card a {
@@ -894,7 +968,7 @@ textarea {
 
 .lightbox-image {
   max-width: 100%;
-  max-height: calc(88vh - 3rem);
+  max-height: calc(88vh - 5.5rem);
   width: auto;
   height: auto;
   object-fit: contain;
@@ -908,6 +982,33 @@ textarea {
   letter-spacing: 0.12em;
   text-transform: uppercase;
   color: var(--text-muted);
+}
+
+.lightbox-download {
+  flex-shrink: 0;
+  padding: 0.5rem 1.1rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: rgba(30, 28, 26, 0.9);
+  color: var(--accent);
+  font: inherit;
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  cursor: pointer;
+  transition:
+    border-color 0.15s ease,
+    color 0.15s ease;
+}
+
+.lightbox-download:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.lightbox-download[hidden] {
+  display: none !important;
 }
 
 .hidden {

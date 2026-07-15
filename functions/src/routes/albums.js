@@ -28,7 +28,7 @@ function stripPhotosForList(raw) {
   return {
     ...meta,
     photoCount: list.length,
-    coverUrl: list[0]?.url || null
+    coverUrl: list[0]?.thumbUrl || list[0]?.url || null
   };
 }
 
@@ -180,11 +180,15 @@ router.post("/:albumId/photos/batch-delete", requireOwner, async (req, res) => {
       return res.status(400).json({ error: "One or more photo ids are not in this album." });
     }
 
-    await Promise.all(
-      targets.map((p) =>
-        getStorageBucket().file(p.path).delete({ ignoreNotFound: true }).catch(() => {})
-      )
-    );
+    const deleteOps = targets.flatMap((p) => {
+      const paths = [p.path];
+      if (p.displayPath) paths.push(p.displayPath);
+      if (p.thumbPath) paths.push(p.thumbPath);
+      return paths.map((storagePath) =>
+        getStorageBucket().file(storagePath).delete({ ignoreNotFound: true }).catch(() => {})
+      );
+    });
+    await Promise.all(deleteOps);
 
     const updates = {};
     for (const id of ids) {
@@ -275,12 +279,21 @@ router.post("/:albumId/photos", requireOwner, async (req, res) => {
           error: "Each photo needs id, url, and path (storage object path)."
         });
       }
-      updates[`albums/${albumId}/photos/${id}`] = {
+      const row = {
         url,
         path,
         fileName,
         createdAt: item.createdAt || now
       };
+      const originalUrl = String(item.originalUrl || "").trim();
+      const displayPath = String(item.displayPath || "").trim();
+      const thumbUrl = String(item.thumbUrl || "").trim();
+      const thumbPath = String(item.thumbPath || "").trim();
+      if (originalUrl) row.originalUrl = originalUrl;
+      if (displayPath) row.displayPath = displayPath;
+      if (thumbUrl) row.thumbUrl = thumbUrl;
+      if (thumbPath) row.thumbPath = thumbPath;
+      updates[`albums/${albumId}/photos/${id}`] = row;
     }
 
     updates[`albums/${albumId}/updatedAt`] = now;
@@ -308,7 +321,14 @@ router.delete("/:albumId/photos/:photoId", requireOwner, async (req, res) => {
     }
 
     try {
-      await getStorageBucket().file(target.path).delete({ ignoreNotFound: true });
+      const paths = [target.path];
+      if (target.displayPath) paths.push(target.displayPath);
+      if (target.thumbPath) paths.push(target.thumbPath);
+      await Promise.all(
+        paths.map((storagePath) =>
+          getStorageBucket().file(storagePath).delete({ ignoreNotFound: true }).catch(() => {})
+        )
+      );
     } catch (e) {
       // Continue removing DB reference even if file is already gone
     }
@@ -332,11 +352,15 @@ router.delete("/:albumId", requireOwner, async (req, res) => {
     }
 
     const photos = photosObjectToArray(album.photos);
-    await Promise.all(
-      photos.map((p) =>
-        getStorageBucket().file(p.path).delete({ ignoreNotFound: true }).catch(() => {})
-      )
-    );
+    const deleteOps = photos.flatMap((p) => {
+      const paths = [p.path];
+      if (p.displayPath) paths.push(p.displayPath);
+      if (p.thumbPath) paths.push(p.thumbPath);
+      return paths.map((storagePath) =>
+        getStorageBucket().file(storagePath).delete({ ignoreNotFound: true }).catch(() => {})
+      );
+    });
+    await Promise.all(deleteOps);
 
     await deleteRecord("albums", albumId);
     res.json({ ok: true });
