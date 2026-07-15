@@ -407,28 +407,100 @@ function fileExtension(filename = "") {
   return m ? m[0].toLowerCase() : ".jpg";
 }
 
-/** Grid: `thumbUrl` (legacy) or `url` (web JPEG). Lightbox: `url`. Full download: `originalUrl` or `url`. */
+/** Grid: `thumbUrl`. Lightbox: `url` (web JPEG). Full download: `originalUrl` or `url`. */
 function photoFullDownloadUrl(photo) {
   const u = photo?.originalUrl || photo?.url;
   return String(u || "").trim();
 }
 
 /**
- * Site-facing JPEG: resize + quality steps until ≤ cap (Firebase-friendly: small downloads, one derivative).
- * @see https://firebase.google.com/docs/storage - client compress before upload reduces cost/latency.
+ * Client-side JPEG derivatives (Firebase-friendly: compress before upload).
+ * @see https://firebase.google.com/docs/storage
  */
 const WEB_JPEG_MAX_BYTES = 1024 * 1024;
 const WEB_MAX_LONG_EDGE_START = 2400;
 const WEB_MIN_LONG_EDGE = 720;
 const WEB_FLOOR_LONG_EDGE = 480;
-/** Stepped qualities (canvas JPEG); lower steps help hit the byte cap on noisy images. */
 const WEB_JPEG_QUALITY_STEPS = [0.82, 0.74, 0.66, 0.58, 0.5, 0.42, 0.34, 0.28];
 
-/**
- * Single web-optimized JPEG blob (target ≤ WEB_JPEG_MAX_BYTES). Decode once.
- */
-async function buildWebOptimizedJpegBlob(file) {
-  if (!file?.type?.startsWith("image/") || file.type === "image/svg+xml") return null;
+const THUMB_JPEG_MAX_BYTES = 200 * 1024;
+const THUMB_MAX_LONG_EDGE_START = 480;
+const THUMB_MIN_LONG_EDGE = 320;
+const THUMB_FLOOR_LONG_EDGE = 240;
+const THUMB_JPEG_QUALITY_STEPS = [0.78, 0.68, 0.58, 0.48, 0.38];
+
+async function buildResizedJpegBlob(img, w, h, opts) {
+  const {
+    maxBytes,
+    maxLongEdgeStart,
+    minLongEdge,
+    floorLongEdge,
+    qualitySteps
+  } = opts;
+
+  function canvasForMaxSide(maxSide) {
+    let tw = w;
+    let th = h;
+    const longest = Math.max(w, h);
+    if (longest > maxSide) {
+      if (w >= h) {
+        tw = maxSide;
+        th = Math.round((h / w) * maxSide);
+      } else {
+        th = maxSide;
+        tw = Math.round((w / h) * maxSide);
+      }
+    }
+    const canvas = document.createElement("canvas");
+    canvas.width = tw;
+    canvas.height = th;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    ctx.drawImage(img, 0, 0, tw, th);
+    return canvas;
+  }
+
+  async function canvasToJpeg(canvas, quality) {
+    return new Promise((resolve, reject) => {
+      canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("toBlob failed"))), "image/jpeg", quality);
+    });
+  }
+
+  let maxSide = Math.min(maxLongEdgeStart, Math.max(w, h));
+  while (maxSide >= minLongEdge) {
+    const canvas = canvasForMaxSide(maxSide);
+    if (!canvas) return null;
+    for (const q of qualitySteps) {
+      const blob = await canvasToJpeg(canvas, q);
+      if (blob.size <= maxBytes) return blob;
+    }
+    if (Math.max(w, h) <= maxSide) break;
+    maxSide = Math.round(maxSide * 0.82);
+  }
+
+  let side = Math.min(minLongEdge, Math.max(w, h));
+  while (side >= floorLongEdge) {
+    const canvas = canvasForMaxSide(side);
+    if (!canvas) return null;
+    for (const q of qualitySteps) {
+      const blob = await canvasToJpeg(canvas, q);
+      if (blob.size <= maxBytes) return blob;
+    }
+    if (Math.max(w, h) <= side) break;
+    side = Math.round(side * 0.85);
+  }
+
+  const canvas = canvasForMaxSide(floorLongEdge);
+  if (!canvas) return null;
+  const lastQ = qualitySteps[qualitySteps.length - 1];
+  return canvasToJpeg(canvas, lastQ);
+}
+
+/** Decode once; build web (lightbox) and thumb (grid) JPEGs. */
+async function buildPhotoDerivatives(file) {
+  if (!file?.type?.startsWith("image/") || file.type === "image/svg+xml") {
+    return { webBlob: null, thumbBlob: null };
+  }
   const objectUrl = URL.createObjectURL(file);
   try {
     const img = new Image();
@@ -439,66 +511,27 @@ async function buildWebOptimizedJpegBlob(file) {
     });
     const w = img.naturalWidth;
     const h = img.naturalHeight;
-    if (!w || !h) return null;
+    if (!w || !h) return { webBlob: null, thumbBlob: null };
 
-    function canvasForMaxSide(maxSide) {
-      let tw = w;
-      let th = h;
-      const longest = Math.max(w, h);
-      if (longest > maxSide) {
-        if (w >= h) {
-          tw = maxSide;
-          th = Math.round((h / w) * maxSide);
-        } else {
-          th = maxSide;
-          tw = Math.round((w / h) * maxSide);
-        }
-      }
-      const canvas = document.createElement("canvas");
-      canvas.width = tw;
-      canvas.height = th;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) return null;
-      ctx.drawImage(img, 0, 0, tw, th);
-      return canvas;
-    }
-
-    async function canvasToJpeg(canvas, quality) {
-      return new Promise((resolve, reject) => {
-        canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("toBlob failed"))), "image/jpeg", quality);
-      });
-    }
-
-    let maxSide = Math.min(WEB_MAX_LONG_EDGE_START, Math.max(w, h));
-    while (maxSide >= WEB_MIN_LONG_EDGE) {
-      const canvas = canvasForMaxSide(maxSide);
-      if (!canvas) return null;
-      for (const q of WEB_JPEG_QUALITY_STEPS) {
-        const blob = await canvasToJpeg(canvas, q);
-        if (blob.size <= WEB_JPEG_MAX_BYTES) return blob;
-      }
-      if (Math.max(w, h) <= maxSide) break;
-      maxSide = Math.round(maxSide * 0.82);
-    }
-
-    let side = Math.min(WEB_MIN_LONG_EDGE, Math.max(w, h));
-    while (side >= WEB_FLOOR_LONG_EDGE) {
-      const canvas = canvasForMaxSide(side);
-      if (!canvas) return null;
-      for (const q of WEB_JPEG_QUALITY_STEPS) {
-        const blob = await canvasToJpeg(canvas, q);
-        if (blob.size <= WEB_JPEG_MAX_BYTES) return blob;
-      }
-      if (Math.max(w, h) <= side) break;
-      side = Math.round(side * 0.85);
-    }
-
-    const canvas = canvasForMaxSide(WEB_FLOOR_LONG_EDGE);
-    if (!canvas) return null;
-    const lastQ = WEB_JPEG_QUALITY_STEPS[WEB_JPEG_QUALITY_STEPS.length - 1];
-    return canvasToJpeg(canvas, lastQ);
+    const [webBlob, thumbBlob] = await Promise.all([
+      buildResizedJpegBlob(img, w, h, {
+        maxBytes: WEB_JPEG_MAX_BYTES,
+        maxLongEdgeStart: WEB_MAX_LONG_EDGE_START,
+        minLongEdge: WEB_MIN_LONG_EDGE,
+        floorLongEdge: WEB_FLOOR_LONG_EDGE,
+        qualitySteps: WEB_JPEG_QUALITY_STEPS
+      }),
+      buildResizedJpegBlob(img, w, h, {
+        maxBytes: THUMB_JPEG_MAX_BYTES,
+        maxLongEdgeStart: THUMB_MAX_LONG_EDGE_START,
+        minLongEdge: THUMB_MIN_LONG_EDGE,
+        floorLongEdge: THUMB_FLOOR_LONG_EDGE,
+        qualitySteps: THUMB_JPEG_QUALITY_STEPS
+      })
+    ]);
+    return { webBlob, thumbBlob };
   } catch {
-    return null;
+    return { webBlob: null, thumbBlob: null };
   } finally {
     URL.revokeObjectURL(objectUrl);
   }
@@ -538,8 +571,8 @@ async function uploadPhotoFile(albumId, file) {
   });
   const originalUrl = await getDownloadURL(storageRef);
 
-  const webBlob = await buildWebOptimizedJpegBlob(file);
-  if (!webBlob) {
+  const { webBlob, thumbBlob } = await buildPhotoDerivatives(file);
+  if (!webBlob && !thumbBlob) {
     return {
       id: photoId,
       url: originalUrl,
@@ -548,20 +581,33 @@ async function uploadPhotoFile(albumId, file) {
     };
   }
 
-  const webPath = `albums/${albumId}/${photoId}_web.jpg`;
-  const webRef = ref(state.storage, webPath);
-  await uploadBytes(webRef, webBlob, { contentType: "image/jpeg" });
-  const webUrl = await getDownloadURL(webRef);
-
-  return {
+  const row = {
     id: photoId,
     path: storagePath,
     fileName: file.name || "image.jpg",
-    url: webUrl,
     originalUrl,
-    displayPath: webPath,
-    webBytes: webBlob.size
+    url: originalUrl
   };
+
+  if (webBlob) {
+    const webPath = `albums/${albumId}/${photoId}_web.jpg`;
+    const webRef = ref(state.storage, webPath);
+    await uploadBytes(webRef, webBlob, { contentType: "image/jpeg" });
+    row.url = await getDownloadURL(webRef);
+    row.displayPath = webPath;
+    row.webBytes = webBlob.size;
+  }
+
+  if (thumbBlob) {
+    const thumbPath = `albums/${albumId}/${photoId}_thumb.jpg`;
+    const thumbRef = ref(state.storage, thumbPath);
+    await uploadBytes(thumbRef, thumbBlob, { contentType: "image/jpeg" });
+    row.thumbUrl = await getDownloadURL(thumbRef);
+    row.thumbPath = thumbPath;
+    row.thumbBytes = thumbBlob.size;
+  }
+
+  return row;
 }
 
 function openLightbox(photos, index, options = {}) {
@@ -992,7 +1038,7 @@ async function renderAlbum(albumId) {
       ? `
     <section class="owner-panel" aria-label="Upload to this album">
       <h2>Add photos to this album</h2>
-      <p class="owner-panel-lead">Each image is <strong>two uploads</strong>: your <strong>original</strong> file (for “download full size”) and one <strong>web JPEG</strong> (long edge up to ~${WEB_MAX_LONG_EDGE_START}px, tuned to about <strong>≤1&nbsp;MB</strong> when the browser can compress it—grid and lightbox both use that copy so pages stay fast on Firebase Storage bandwidth). Formats the browser can’t re-encode (or non-images) stay original-only. The <strong>status line</strong> lists average web file size. File names must be unique in this album. Large batches upload in parallel.</p>
+      <p class="owner-panel-lead">Each image is <strong>three uploads</strong>: your <strong>original</strong> (for “download full size”), a <strong>web JPEG</strong> for the lightbox (long edge up to ~${WEB_MAX_LONG_EDGE_START}px, target ≤1&nbsp;MB), and a <strong>thumbnail</strong> for album grids (long edge up to ~${THUMB_MAX_LONG_EDGE_START}px, target ≤200&nbsp;KB). Formats the browser can’t re-encode stay original-only. File names must be unique in this album. Large batches upload in parallel.</p>
       <div class="upload-dropzone" id="album-upload-dropzone" tabindex="-1">
         <input type="file" id="album-upload-input" accept="image/*" multiple />
         <button type="button" class="btn" id="album-upload-btn" style="margin-top:0.75rem">Upload selected</button>
@@ -1308,16 +1354,25 @@ async function renderAlbum(albumId) {
         });
         await registerAlbumPhotos(albumId, results);
         const skipNote = skipped.length ? `Skipped ${skipped.length} duplicate name(s). ` : "";
-        const withWeb = results.filter((r) => r.displayPath).length;
-        const originalsOnly = results.length - withWeb;
+        const withDerivatives = results.filter((r) => r.displayPath || r.thumbPath).length;
+        const originalsOnly = results.length - withDerivatives;
         const webSizes = results.map((r) => r.webBytes).filter((n) => Number.isFinite(n) && n > 0);
+        const thumbSizes = results.map((r) => r.thumbBytes).filter((n) => Number.isFinite(n) && n > 0);
         const avgWeb =
           webSizes.length > 0 ? Math.round(webSizes.reduce((a, b) => a + b, 0) / webSizes.length) : 0;
-        const avgWebLabel = avgWeb > 0 ? ` Average web JPEG size: ~${(avgWeb / 1024).toFixed(0)} KB.` : "";
+        const avgThumb =
+          thumbSizes.length > 0 ? Math.round(thumbSizes.reduce((a, b) => a + b, 0) / thumbSizes.length) : 0;
+        const sizeNote = [
+          avgWeb > 0 ? `avg web ~${(avgWeb / 1024).toFixed(0)} KB` : "",
+          avgThumb > 0 ? `avg thumb ~${(avgThumb / 1024).toFixed(0)} KB` : ""
+        ]
+          .filter(Boolean)
+          .join(", ");
+        const sizeLabel = sizeNote ? ` ${sizeNote}.` : "";
         const previewNote =
-          withWeb === results.length
-            ? ` Every photo has original + web JPEG (target ≤1 MB).${avgWebLabel}`
-            : ` ${withWeb} photo${withWeb === 1 ? "" : "s"} got a web JPEG; ${originalsOnly} kept original only (could not build a web copy in-browser).${avgWebLabel}`;
+          withDerivatives === results.length
+            ? ` Every photo has original + web + thumbnail.${sizeLabel}`
+            : ` ${withDerivatives} photo${withDerivatives === 1 ? "" : "s"} got web/thumb copies; ${originalsOnly} kept original only.${sizeLabel}`;
         statusEl.textContent = `${skipNote}Uploaded ${toUpload.length} photo${toUpload.length === 1 ? "" : "s"}.${previewNote}`;
         uploadInput.value = "";
         render();
